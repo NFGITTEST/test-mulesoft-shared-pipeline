@@ -90,6 +90,15 @@ jobs:
     outputs:
       repos: ${{ steps.parse.outputs.repos }}
     steps:
+      - name: Check NFGITTEST_PAT is available
+        env:
+          PAT: ${{ secrets.NFGITTEST_PAT }}
+        run: |
+          if [ -z "$PAT" ]; then
+            echo "::error title=Missing secret::NFGITTEST_PAT is empty. Add it as a repository or organization secret on the repo running this workflow. If this workflow is called from another repo, the caller must pass it (secrets: inherit, or map NFGITTEST_PAT under secrets)."
+            exit 1
+          fi
+
       - name: Validate inputs
         id: parse
         shell: python
@@ -175,6 +184,24 @@ jobs:
       matrix:
         repo: ${{ fromJSON(needs.prepare.outputs.repos) }}
     steps:
+      - name: Check token can push to ${{ matrix.repo }}
+        env:
+          GH_TOKEN: ${{ secrets.NFGITTEST_PAT }}
+          REPO: ${{ matrix.repo }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error title=Missing secret::NFGITTEST_PAT is empty"
+            exit 1
+          fi
+          PUSH="$(gh api "repos/${REPO}" --jq '.permissions.push' 2>&1)" || {
+            echo "::error title=No access::NFGITTEST_PAT cannot read ${REPO}: ${PUSH}"
+            exit 1
+          }
+          if [ "$PUSH" != "true" ]; then
+            echo "::error title=No write access::NFGITTEST_PAT has no write access to ${REPO}"
+            exit 1
+          fi
+
       - name: Checkout source repo (templates for full_file)
         if: inputs.update_mode == 'full_file'
         uses: actions/checkout@v4
