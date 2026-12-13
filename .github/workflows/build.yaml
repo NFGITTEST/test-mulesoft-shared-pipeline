@@ -1,0 +1,212 @@
+name: CH2 Build Workflow
+
+on:
+  workflow_call:
+    inputs:
+      dev-flow:
+        description: "true = dev (build+deploy) -> uat (deploy) -> prod (deploy). false = uat (build+deploy) -> prod (deploy)."
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  # 🩹 Was this push the merge of a hotfix/* PR into this branch? If so, force build + deploy.
+  detect-hotfix:
+    runs-on: ubuntu-latest
+    outputs:
+      hotfix: ${{ steps.detect.outputs.hotfix }}
+    steps:
+      - name: Detect hotfix merge
+        id: detect
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          # Primary: PRs merged into this branch by this commit (merge, squash and rebase)
+          count=$(gh api "repos/$REPO/commits/$SHA/pulls" \
+            --jq "[.[] | select(.merged_at != null and .base.ref == \"$BRANCH\" and (.head.ref | startswith(\"hotfix/\")))] | length" \
+            2>/dev/null || echo 0)
+          # Fallback on the commit message: GitHub's "Merge pull request #N from org/hotfix/x"
+          # and a local "Merge branch 'hotfix/x' into ..."
+          msg=$(git log -1 --format=%s "$SHA" 2>/dev/null || true)
+          if [[ -z "$msg" ]]; then
+            msg=$(gh api "repos/$REPO/commits/$SHA" --jq '.commit.message | split("\n")[0]' 2>/dev/null || true)
+          fi
+          if [[ "${count:-0}" -gt 0 ]] || [[ "$msg" =~ ^Merge\ (pull\ request\ \#[0-9]+\ from\ [^/]+/|branch\ \')hotfix/ ]]; then
+            echo "hotfix=true" >> "$GITHUB_OUTPUT"
+            echo "Hotfix merge into $BRANCH detected: forcing build + deploy"
+          else
+            echo "hotfix=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  # 🔧 Build and publish the asset when:
+  #    - this is the "build branch" (dev-flow=true -> dev / dev-v*, dev-flow=false -> uat / uat-v*), or
+  #    - a hotfix/* branch was just merged into this branch (any of dev / uat / main)
+  build:
+    needs: [detect-hotfix]
+    if: ${{ needs.detect-hotfix.outputs.hotfix == 'true' || (inputs.dev-flow && (github.ref_name == 'dev' || startsWith(github.ref_name, 'dev-v'))) || (!inputs.dev-flow && (github.ref_name == 'uat' || startsWith(github.ref_name, 'uat-v'))) }}
+    runs-on: ubuntu-latest
+    environment: ${{ (github.ref_name == 'dev' || startsWith(github.ref_name, 'dev-v')) && 'dev' || (github.ref_name == 'uat' || startsWith(github.ref_name, 'uat-v')) && 'uat' || 'prod' }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'zulu'
+          java-version: '17'
+          cache: maven
+
+      - name: Setup maven 3.9.9
+        uses: stCarolas/setup-maven@v5
+        with:
+          maven-version: 3.9.9
+
+      # 🔍 Extract asset info from pom.xml
+      - name: Extract asset parameters
+        run: |
+          groupId=$(mvn help:evaluate -Dexpression=project.groupId -q -DforceStdout)
+          assetId=$(mvn help:evaluate -Dexpression=project.artifactId -q -DforceStdout)
+          version=$(mvn help:evaluate -Dexpression=project.version -q -DforceStdout)
+
+          echo "assetGroup=$groupId" >> "$GITHUB_ENV"
+          echo "assetId=$assetId" >> "$GITHUB_ENV"
+          echo "assetVersion=$version" >> "$GITHUB_ENV"
+          echo "group = $groupId, assetId = $assetId, version = $version"
+          echo "muleVersion=4.9.24" >> "$GITHUB_ENV"
+          echo "javaVersion=17" >> "$GITHUB_ENV"
+          echo "releaseChannel=LTS" >> "$GITHUB_ENV"
+
+          MAJOR_VERSION=$(echo $version | cut -d. -f1)
+          echo "MAJOR_VERSION=$MAJOR_VERSION" >> "$GITHUB_ENV"
+
+          if [[ "${{ vars.RUN_MUNIT }}" != "" ]]; then
+            echo "runMUnit=${{ vars.RUN_MUNIT }}" >> "$GITHUB_ENV"
+          else
+            echo "runMUnit=true" >> "$GITHUB_ENV"   
+          fi 
+
+          if [[ "${{ vars.MUNIT_COVERAGE }}" != "" ]]; then
+             echo "coverage=${{ vars.MUNIT_COVERAGE }}" >> "$GITHUB_ENV"
+          else
+             echo "coverage=75" >> "$GITHUB_ENV"  
+          fi                          
+
+
+      # 🧪 Check if version already exists in Exchange
+      - name: Check if asset exists
+        run: |
+          token=`curl -sb --location --request POST 'https://anypoint.mulesoft.com/accounts/api/v2/oauth2/token' --header 'Content-Type: application/json' --data-raw '{"client_id": "${{ secrets.CA_CLIENTID }}", "client_secret": "${{ secrets.CA_CLIENTSECRET }}", "grant_type": "client_credentials"}' | jq -j '.access_token'`
+          asset=`curl -sb --location --request POST 'https://anypoint.mulesoft.com/graph/api/v1/graphql' --header 'Content-Type: application/json' --header "Authorization: Bearer $token" --data-raw '{"query": "{assets(asset:{groupId:\"${{ env.assetGroup }}\", assetId:\"${{ env.assetId }}\", version:\"${{ env.assetVersion }}\"}){assetId version type}}"}'`
+          echo "::add-mask::$token"
+          echo "response = $asset"
+          echo "assetresponse=$asset" >> "$GITHUB_ENV"
+          echo "token=$token" >> "$GITHUB_ENV"
+
+      # 🔐 Create Maven settings.xml if version is new
+      - name: Create settings.xml
+        uses: whelk-io/maven-settings-xml-action@v21
+        with:
+          servers: >
+            [
+              {
+                "id": "REDACTED-REPOSITORY-ID",
+                "username": "~~~Client~~~",
+                "password": "${{ secrets.CA_CLIENTID }}~?~${{ secrets.CA_CLIENTSECRET }}"
+              },
+              {
+                "id": "EE-REPOSITORY-ID",
+                "username": "${{ secrets.NEXUS_USER }}",
+                "password": "${{ secrets.NEXUS_PASSWORD }}"
+              },
+              {
+                "id": "anypoint-exchange-v3",
+                "username": "~~~Client~~~",
+                "password": "${{ secrets.CA_CLIENTID }}~?~${{ secrets.CA_CLIENTSECRET }}"
+              }
+            ]
+          repositories: >
+            [
+              {
+                "id": "EE-REPOSITORY-ID",
+                "name": "EE Anypoint Exchange",
+                "url": "https://repository.mulesoft.org/nexus-ee/content/repositories/releases-ee/",
+                "releases": { "enabled": true },
+                "snapshots": { "enabled": true }
+              },
+              {
+                "id": "central",
+                "name": "Maven Central",
+                "url": "https://repo1.maven.org/maven2",
+                "releases": { "enabled": true },
+                "snapshots": { "enabled": false }
+              }
+            ]
+
+      # ⚠️ Warn if the version already exists on Exchange
+      - name: Update version for existing
+        if: ${{ contains(env.assetresponse, 'assetId') }}
+        run: |
+
+          version=`curl --location 'https://anypoint.mulesoft.com/graph/api/v2/graphql' \--header 'Authorization: Bearer ${{ env.token }}' \--header 'Content-Type: application/json' --data '{    "query":"{asset(groupId: \"${{ env.assetGroup }}\",assetId: \"${{ env.assetId }}\"){groupId assetId version}}"}' | jq -r '.data.asset.version'`
+
+          echo "version=$version" >> "$GITHUB_ENV"
+          echo "existing=true" >> "$GITHUB_ENV"
+
+      - name: New API
+        if: ${{ !contains(env.assetresponse, 'assetId') }}
+        run: |
+          echo "version=${{ env.assetVersion }}" >> "$GITHUB_ENV"
+          echo "existing=false" >> "$GITHUB_ENV"
+
+      - name: Patch pom
+        uses: FPCB/fl-prepaid-mulesoft-shared-pipeline/.github/actions/patch-pom@main
+        with:
+          mode: build
+          version: ${{ env.version }}
+          existing: ${{ env.existing }}
+          major-version: ${{ env.MAJOR_VERSION }}
+          mule-version: ${{ env.muleVersion }}
+          java-version: ${{ env.javaVersion }}
+          release-channel: ${{ env.releaseChannel }}
+          run-munit: ${{ env.runMUnit }}
+          munit-coverage: ${{ env.coverage }}
+          mule-env: ${{ vars.MULE_ENV }}
+          munit-enc-key: ${{ secrets.MUNIT_ENC_KEY }}
+          last-mile-security: ${{ vars.LAST_MILE_SECURITY }}
+          public-url: ${{ vars.URL }}
+          path-rewrite: ${{ vars.PATH_REWRITE }}
+
+      # 🚀 Build and deploy artifact to Exchange
+      - name: Publish to Exchange with coverage
+        if: ${{ env.runMUnit == 'true' }}
+        env:
+          MULE_ENV: ${{ vars.MULE_ENV }}
+          ENC_KEY: ${{ secrets.ENCRYPTION_KEY }}
+        run: |
+          ENC_KEY="$(printf '%s' "$ENC_KEY" | tr -d '[:space:]')"
+          mvn deploy \
+            -Dmule.env="$MULE_ENV" \
+            -Denc.key="$ENC_KEY" \
+            -Dorg.apache.http.client.CookieSpec=standard
+
+      - name: Publish to Exchange without coverage
+        if: ${{ env.runMUnit == 'false' }}
+        run: |
+          mvn deploy -DskipMunitTests
+
+  # 🚀 Deploy. Runs after a successful build, or on its own when the build was skipped
+  #    (dev-flow: uat/main pushes; old flow: main pushes).
+  deploy:
+    needs: [detect-hotfix, build]
+    if: ${{ !failure() && !cancelled() }}
+    uses: ./.github/workflows/deploy.yaml
+    with:
+      environment: ${{ (github.ref_name == 'dev' || startsWith(github.ref_name, 'dev-v')) && 'dev' || (github.ref_name == 'uat' || startsWith(github.ref_name, 'uat-v')) && 'uat' || 'prod' }}
+    secrets: inherit

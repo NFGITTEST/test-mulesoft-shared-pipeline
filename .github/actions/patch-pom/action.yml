@@ -1,0 +1,70 @@
+name: Patch Mule POM
+description: Injects CH2 deployment, Exchange repo and (build mode) MUnit config into a Mule pom.xml
+
+inputs:
+  mode:
+    description: "build | deploy"
+    required: true
+  version:
+    description: "build: current pom version (or latest Exchange version if it already exists). deploy: latest Exchange version."
+    required: true
+  existing:
+    description: "build mode only: true if this version already exists in Exchange (patch number is bumped)"
+    default: "false"
+  major-version:
+    required: true
+  secure-properties:
+    description: 'JSON array of property names added as protected CH2 properties, e.g. ["sf.oauth.consumer.key"]. Each value is read from the Maven property of the same name (-D<name>=...).'
+    default: ""
+  custom-properties:
+    description: 'JSON array of "key:value" strings added to the CH2 app Properties, e.g. ["Test1:test2"]'
+    default: ""
+  app-name-suffix:
+    description: "Appended to the CH2 application name, e.g. -dev -> <name>-v1-dev"
+    default: ""
+  mule-version:
+    default: "4.9.24"
+  java-version:
+    default: "17"
+  release-channel:
+    default: "LTS"
+  last-mile-security:
+    default: ""
+  public-url:
+    default: ""
+  path-rewrite:
+    default: ""
+  run-munit:
+    default: "true"
+  munit-coverage:
+    default: "75"
+  mule-env:
+    default: ""
+  munit-enc-key:
+    description: "build mode only: enc.key used by the MUnit run"
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Patch pom.xml
+      shell: bash
+      env:
+        MODE: ${{ inputs.mode }}
+        VERSION: ${{ inputs.version }}
+        EXISTING: ${{ inputs.existing }}
+        MAJOR_VERSION: ${{ inputs.major-version }}
+        APP_NAME_SUFFIX: ${{ inputs.app-name-suffix }}
+        CUSTOM_PROPERTIES: ${{ inputs.custom-properties }}
+        SECURE_PROPERTIES: ${{ inputs.secure-properties }}
+        MULE_VERSION: ${{ inputs.mule-version }}
+        JAVA_VERSION: ${{ inputs.java-version }}
+        RELEASE_CHANNEL: ${{ inputs.release-channel }}
+        LAST_MILE_SECURITY: ${{ inputs.last-mile-security }}
+        PUBLIC_URL: ${{ inputs.public-url }}
+        PATH_REWRITE: ${{ inputs.path-rewrite }}
+        RUN_MUNIT: ${{ inputs.run-munit }}
+        MUNIT_COVERAGE: ${{ inputs.munit-coverage }}
+        MULE_ENV: ${{ inputs.mule-env }}
+        MUNIT_ENC_KEY: ${{ inputs.munit-enc-key }}
+      run: python3 "${{ github.action_path }}/patch_pom.py"

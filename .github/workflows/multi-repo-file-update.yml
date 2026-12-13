@@ -1,0 +1,368 @@
+# .github/workflows/multi-repo-file-update.yml
+#
+# Updates one or more files across one or more repositories.
+#   - update_mode: full_file    -> write whole files (inline content or a template file from this repo)
+#   - update_mode: find_replace -> literal or regex find/replace over files matched by glob
+#   - delivery:    pull_request -> push a branch and open (or update) a PR
+#   - delivery:    direct_push  -> commit straight to the base branch
+#
+# Can be run manually (workflow_dispatch) or called from other repos (workflow_call).
+# Requires secret REPO_UPDATE_TOKEN (PAT or GitHub App token) with Contents + Pull requests
+# write access on every target repo (+ Workflows write if you edit .github/workflows/*).
+
+name: Multi-Repo File Update
+
+run-name: "File update (${{ inputs.update_mode }} / ${{ inputs.delivery }}) -> ${{ inputs.repositories }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      repositories:
+        description: "Target repos, comma-separated (owner/repo, or just repo = this org)"
+        required: true
+        type: string
+      update_mode:
+        description: "How files are changed"
+        required: true
+        type: choice
+        options: [find_replace, full_file]
+        default: find_replace
+      changes:
+        description: "JSON array of changes (see docs at bottom of this file)"
+        required: true
+        type: string
+      delivery:
+        description: "Raise a pull request or push directly"
+        required: true
+        type: choice
+        options: [pull_request, direct_push]
+        default: pull_request
+      base_branch:
+        description: "Branch to update / PR into (blank = each repo's default branch)"
+        required: false
+        type: string
+        default: ""
+      branch_name:
+        description: "PR head branch (blank = auto-update/<run id>)"
+        required: false
+        type: string
+        default: ""
+      commit_message:
+        description: "Commit message (also used as PR title)"
+        required: false
+        type: string
+        default: "chore: automated multi-file update"
+      pr_reviewers:
+        description: "Comma-separated reviewers (PR mode only)"
+        required: false
+        type: string
+        default: ""
+      dry_run:
+        description: "Show the diff only, do not push"
+        required: false
+        type: boolean
+        default: false
+
+  workflow_call:
+    inputs:
+      repositories:   { required: true,  type: string }
+      update_mode:    { required: true,  type: string }   # find_replace | full_file
+      changes:        { required: true,  type: string }
+      delivery:       { required: false, type: string, default: pull_request }  # pull_request | direct_push
+      base_branch:    { required: false, type: string, default: "" }
+      branch_name:    { required: false, type: string, default: "" }
+      commit_message: { required: false, type: string, default: "chore: automated multi-file update" }
+      pr_reviewers:   { required: false, type: string, default: "" }
+      dry_run:        { required: false, type: boolean, default: false }
+    secrets:
+      REPO_UPDATE_TOKEN:
+        required: true
+
+permissions:
+  contents: read   # GITHUB_TOKEN only reads this repo; target repos use REPO_UPDATE_TOKEN
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # 1. Validate inputs and build the repo matrix
+  # ---------------------------------------------------------------------------
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      repos: ${{ steps.parse.outputs.repos }}
+    steps:
+      - name: Validate inputs
+        id: parse
+        shell: python
+        env:
+          OWNER: ${{ github.repository_owner }}
+          REPOS: ${{ inputs.repositories }}
+          UPDATE_MODE: ${{ inputs.update_mode }}
+          DELIVERY: ${{ inputs.delivery }}
+          CHANGES: ${{ inputs.changes }}
+        run: |
+          import json, os, re, sys
+
+          def fail(msg):
+              print(f"::error::{msg}")
+              sys.exit(1)
+
+          owner = os.environ["OWNER"]
+          mode = os.environ["UPDATE_MODE"].strip()
+          delivery = os.environ["DELIVERY"].strip()
+
+          if mode not in ("full_file", "find_replace"):
+              fail(f"update_mode must be 'full_file' or 'find_replace', got '{mode}'")
+          if delivery not in ("pull_request", "direct_push"):
+              fail(f"delivery must be 'pull_request' or 'direct_push', got '{delivery}'")
+
+          # --- repositories ---
+          repos = []
+          for item in os.environ["REPOS"].replace("\n", ",").split(","):
+              r = item.strip()
+              if not r:
+                  continue
+              if "/" not in r:
+                  r = f"{owner}/{r}"
+              if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", r):
+                  fail(f"Invalid repository name: '{item.strip()}'")
+              if r.lower() not in (x.lower() for x in repos):
+                  repos.append(r)
+          if not repos:
+              fail("No repositories provided")
+
+          # --- changes ---
+          try:
+              changes = json.loads(os.environ["CHANGES"])
+          except json.JSONDecodeError as e:
+              fail(f"'changes' is not valid JSON: {e}")
+          if isinstance(changes, dict):
+              changes = [changes]
+          if not isinstance(changes, list) or not changes:
+              fail("'changes' must be a non-empty JSON array")
+
+          for i, c in enumerate(changes, 1):
+              if not isinstance(c, dict) or not c.get("path"):
+                  fail(f"Change #{i}: 'path' is required")
+              if mode == "full_file" and (("content" in c) == ("source" in c)):
+                  fail(f"Change #{i}: full_file needs exactly one of 'content' or 'source'")
+              if mode == "find_replace":
+                  if not c.get("find"):
+                      fail(f"Change #{i}: find_replace needs a non-empty 'find'")
+                  if c.get("regex"):
+                      try:
+                          re.compile(c["find"])
+                      except re.error as e:
+                          fail(f"Change #{i}: invalid regex: {e}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+              fh.write(f"repos={json.dumps(repos)}\n")
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as fh:
+              fh.write("## Multi-repo file update\n\n")
+              fh.write(f"- **Mode:** `{mode}`\n- **Delivery:** `{delivery}`\n")
+              fh.write(f"- **Changes:** {len(changes)}\n- **Repositories:** {', '.join(f'`{r}`' for r in repos)}\n\n")
+
+  # ---------------------------------------------------------------------------
+  # 2. Apply changes to each repo in parallel
+  # ---------------------------------------------------------------------------
+  update:
+    needs: prepare
+    name: ${{ matrix.repo }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        repo: ${{ fromJSON(needs.prepare.outputs.repos) }}
+    steps:
+      - name: Checkout source repo (templates for full_file)
+        if: inputs.update_mode == 'full_file'
+        uses: actions/checkout@v4
+        with:
+          path: source
+          persist-credentials: false
+
+      - name: Checkout target repo
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ matrix.repo }}
+          ref: ${{ inputs.base_branch }}
+          token: ${{ secrets.REPO_UPDATE_TOKEN }}
+          path: target
+          fetch-depth: 1
+
+      - name: Apply changes
+        shell: python
+        env:
+          UPDATE_MODE: ${{ inputs.update_mode }}
+          CHANGES: ${{ inputs.changes }}
+          REPO: ${{ matrix.repo }}
+        run: |
+          import glob, json, os, re, sys
+          from pathlib import Path
+
+          mode = os.environ["UPDATE_MODE"].strip()
+          changes = json.loads(os.environ["CHANGES"])
+          if isinstance(changes, dict):
+              changes = [changes]
+          target = Path("target").resolve()
+          source = Path("source").resolve()
+          rows = []
+
+          def resolve(root, rel):
+              p = (root / rel).resolve()
+              if p != root and root not in p.parents:
+                  sys.exit(f"::error::Path escapes repository: {rel}")
+              if ".git" in p.relative_to(root).parts:
+                  sys.exit(f"::error::Refusing to modify .git: {rel}")
+              return p
+
+          def read_text(p):
+              with open(p, encoding="utf-8", newline="") as fh:   # newline="" keeps CRLF intact
+                  return fh.read()
+
+          def write_text(p, text):
+              with open(p, "w", encoding="utf-8", newline="") as fh:
+                  fh.write(text)
+
+          if mode == "full_file":
+              for c in changes:
+                  dest = resolve(target, c["path"])
+                  if "content" in c:
+                      new = str(c["content"]).encode("utf-8")
+                  else:
+                      src = resolve(source, c["source"])
+                      if not src.is_file():
+                          sys.exit(f"::error::Source file not found: {c['source']}")
+                      new = src.read_bytes()
+                  old = dest.read_bytes() if dest.exists() else None
+                  if old == new:
+                      rows.append(f"| `{c['path']}` | unchanged |")
+                      continue
+                  dest.parent.mkdir(parents=True, exist_ok=True)
+                  dest.write_bytes(new)
+                  rows.append(f"| `{c['path']}` | {'created' if old is None else 'replaced'} |")
+
+          else:  # find_replace
+              for c in changes:
+                  pattern, find = c["path"], c["find"]
+                  repl = c.get("replace", "")
+                  count = int(c.get("count", 0))          # 0 = all occurrences (per file)
+                  files = sorted(
+                      f for f in glob.glob(pattern, root_dir=target, recursive=True, include_hidden=True)
+                      if (target / f).is_file() and ".git" not in Path(f).parts
+                  )
+                  if not files:
+                      msg = f"No files match '{pattern}' in {os.environ['REPO']}"
+                      if c.get("required"):
+                          sys.exit(f"::error::{msg}")
+                      print(f"::warning::{msg}")
+                      rows.append(f"| `{pattern}` | no matching files |")
+                      continue
+                  for f in files:
+                      p = resolve(target, f)
+                      try:
+                          text = read_text(p)
+                      except UnicodeDecodeError:
+                          print(f"::warning::Skipping binary / non-UTF-8 file {f}")
+                          continue
+                      if c.get("regex"):
+                          flags = re.MULTILINE | (re.IGNORECASE if c.get("ignore_case") else 0)
+                          new, n = re.subn(find, repl, text, count=count, flags=flags)
+                      else:
+                          n = text.count(find)
+                          n = min(n, count) if count else n
+                          new = text.replace(find, repl, count if count else -1)
+                      if n and new != text:
+                          write_text(p, new)
+                          rows.append(f"| `{f}` | {n} replacement(s) |")
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as fh:
+              fh.write(f"### {os.environ['REPO']}\n\n| File | Result |\n|---|---|\n")
+              fh.write("\n".join(rows or ["| — | nothing matched |"]) + "\n\n")
+
+      - name: Commit, push / open PR
+        working-directory: target
+        env:
+          GH_TOKEN: ${{ secrets.REPO_UPDATE_TOKEN }}
+          REPO: ${{ matrix.repo }}
+          DELIVERY: ${{ inputs.delivery }}
+          UPDATE_MODE: ${{ inputs.update_mode }}
+          BRANCH_NAME: ${{ inputs.branch_name }}
+          COMMIT_MESSAGE: ${{ inputs.commit_message }}
+          PR_REVIEWERS: ${{ inputs.pr_reviewers }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898810+github-actions[bot]@users.noreply.github.com"
+
+          BASE="$(git rev-parse --abbrev-ref HEAD)"
+          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+
+          if [ -z "$(git status --porcelain)" ]; then
+            echo "No changes for $REPO"
+            echo "No changes — nothing to commit." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          git add -A
+          STAT="$(git diff --cached --stat)"
+          { echo '```'; echo "$STAT"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$DRY_RUN" = "true" ]; then
+            git --no-pager diff --cached
+            echo "🔍 **Dry run** — nothing pushed." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          # ---------- direct push ----------
+          if [ "$DELIVERY" = "direct_push" ]; then
+            git commit -m "$COMMIT_MESSAGE"
+            git push origin "HEAD:${BASE}"
+            echo "✅ Pushed directly to \`${BASE}\` ($(git rev-parse --short HEAD))" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          # ---------- pull request ----------
+          BRANCH="${BRANCH_NAME:-auto-update/${GITHUB_RUN_ID}}"
+          git checkout -b "$BRANCH"
+          git commit -m "$COMMIT_MESSAGE"
+          git push --force origin "$BRANCH"
+
+          PR_URL="$(gh pr list --repo "$REPO" --head "$BRANCH" --state open --json url --jq '.[0].url // empty')"
+          if [ -n "$PR_URL" ]; then
+            echo "🔁 Updated existing PR: $PR_URL" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          BODY="$(printf 'Automated **%s** update.\n\nTriggered by: %s\n\n```\n%s\n```\n' "$UPDATE_MODE" "$RUN_URL" "$STAT")"
+          ARGS=(--repo "$REPO" --base "$BASE" --head "$BRANCH" --title "$COMMIT_MESSAGE" --body "$BODY")
+          IFS=',' read -ra REVS <<< "$PR_REVIEWERS"
+          for r in "${REVS[@]}"; do
+            r="$(echo "$r" | xargs)"
+            [ -n "$r" ] && ARGS+=(--reviewer "$r")
+          done
+
+          PR_URL="$(gh pr create "${ARGS[@]}")"
+          echo "✅ PR opened: $PR_URL" >> "$GITHUB_STEP_SUMMARY"
+
+# =============================================================================
+# `changes` input format
+# =============================================================================
+# full_file  (exactly one of content / source per entry; creates file if missing)
+#   [
+#     {"path": "CODEOWNERS",           "content": "* @my-org/platform-team\n"},
+#     {"path": ".github/dependabot.yml","source": "templates/dependabot.yml"}   # file in THIS repo
+#   ]
+#
+# find_replace  (path is a glob, ** supported)
+#   [
+#     {"path": "**/*.yml",   "find": "actions/checkout@v3", "replace": "actions/checkout@v4"},
+#     {"path": "pom.xml",    "find": "<java.version>\\d+</java.version>",
+#                            "replace": "<java.version>21</java.version>", "regex": true},
+#     {"path": "README.md",  "find": "old-org", "replace": "new-org",
+#                            "ignore_case": true, "regex": true, "count": 1, "required": true}
+#   ]
+#   Options: regex (bool), ignore_case (regex only), count (max per file, 0 = all),
+#            required (fail the repo's job if the glob matches nothing)
