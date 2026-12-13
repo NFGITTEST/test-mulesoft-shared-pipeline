@@ -7,7 +7,7 @@
 #   - delivery:    direct_push  -> commit straight to the base branch
 #
 # Can be run manually (workflow_dispatch) or called from other repos (workflow_call).
-# Requires secret Workflow_PAT (PAT or GitHub App token) with Contents + Pull requests
+# Requires secret NFGITTEST_PAT (PAT or GitHub App token) with Contents + Pull requests
 # write access on every target repo (+ Workflows write if you edit .github/workflows/*).
 
 name: Multi-Repo File Update
@@ -75,11 +75,11 @@ on:
       pr_reviewers:   { required: false, type: string, default: "" }
       dry_run:        { required: false, type: boolean, default: false }
     secrets:
-      Workflow_PAT:
+      NFGITTEST_PAT:
         required: true
 
 permissions:
-  contents: read   # GITHUB_TOKEN only reads this repo; target repos use Workflow_PAT
+  contents: read   # GITHUB_TOKEN only reads this repo; target repos use NFGITTEST_PAT
 
 jobs:
   # ---------------------------------------------------------------------------
@@ -187,7 +187,7 @@ jobs:
         with:
           repository: ${{ matrix.repo }}
           ref: ${{ inputs.base_branch }}
-          token: ${{ secrets.Workflow_PAT }}
+          token: ${{ secrets.NFGITTEST_PAT }}
           path: target
           fetch-depth: 1
 
@@ -284,7 +284,7 @@ jobs:
       - name: Commit, push / open PR
         working-directory: target
         env:
-          GH_TOKEN: ${{ secrets.Workflow_PAT }}
+          GH_TOKEN: ${{ secrets.NFGITTEST_PAT }}
           REPO: ${{ matrix.repo }}
           DELIVERY: ${{ inputs.delivery }}
           UPDATE_MODE: ${{ inputs.update_mode }}
